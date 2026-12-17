@@ -424,7 +424,9 @@ def restore_docs(request):
                 messages.error(request, str(e))
                 return render_form()
             for pdf in pdf_files:
-                pdf_uploader(pdf, pdf.name)
+                # El respaldo referencia los PDF por su nombre exacto: hay que
+                # sobrescribir, un sufijo dejaría el enlace huérfano
+                pdf_uploader(pdf, pdf.name, overwrite=True)
             recreate_index()
             docs, rows, errors, pdf_names = restore_from_csv(csv_tmp_path)
             # Publicar: sin esto el índice se queda en refresh_interval -1 y

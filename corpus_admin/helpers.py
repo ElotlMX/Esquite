@@ -117,7 +117,7 @@ def get_corpus_info(request):
     return total, docs
 
 
-def pdf_uploader(file, name):
+def pdf_uploader(file, name, overwrite=False):
     """**Función encargada de cargar y guardar el archivo pdf de un nuevo
     documento**
 
@@ -125,23 +125,35 @@ def pdf_uploader(file, name):
     :type: ``FileField``
     :param name: Nombre del archivo PDF
     :type: str
-    :return: Nombre real del archivo guardado; si ya existía un PDF con el
-        mismo nombre se agrega un sufijo (``nombre_1.pdf``) para no
-        sobrescribirlo
+    :param overwrite: ``True`` reemplaza un PDF existente con el mismo nombre.
+        Por defecto ``False``: si el nombre ya existe se agrega un sufijo
+        (``nombre_1.pdf``) para no sobrescribir el archivo de otro documento.
+        La restauración pasa ``True`` porque el respaldo referencia los PDF por
+        su nombre exacto y un sufijo dejaría el enlace huérfano
+    :type: bool
+    :return: Nombre real del archivo guardado, o ``False`` si el nombre es
+        inválido
     :rtype: str
     """
-    LOGGER.info("Subiendo archivo PDF::{}".format(name))
+    LOGGER.info(f"Subiendo archivo PDF::{name}")
     # El nombre llega del cliente: sin el basename, "../../x.pdf" escribiría
     # fuera de MEDIA_ROOT
     name = os.path.basename(name)
     if name in ("", ".", ".."):
         LOGGER.error(f"Nombre de PDF inválido::{name}")
         return False
+    stem, ext = os.path.splitext(name)
+    counter = 1
     path_to_save = settings.BASE_DIR + settings.MEDIA_ROOT + name
+    if not overwrite:
+        while os.path.exists(path_to_save):
+            name = f"{stem}_{counter}{ext}"
+            path_to_save = settings.BASE_DIR + settings.MEDIA_ROOT + name
+            counter += 1
     # Un despliegue nuevo no trae media/ y el respaldo la necesita desde el
     # primer PDF
     os.makedirs(os.path.dirname(path_to_save), exist_ok=True)
-    LOGGER.debug("Path de PDF::{}".format(path_to_save))
+    LOGGER.debug(f"Path de PDF::{path_to_save}")
     with open(path_to_save, "wb+") as destination:
         destination.writelines(file.chunks())
     return name
