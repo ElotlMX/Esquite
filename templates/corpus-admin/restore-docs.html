@@ -1,0 +1,48 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block content %}
+  <h1 class="my-4">Restaurar respaldo</h1>
+  <hr class="mb-3">
+  {% if total > 0 %}
+    <div class="alert alert-warning" role="alert">
+      <i class="fa fa-exclamation-triangle"></i>
+      El índice <b>{{ index }}</b> tiene <b>{{ total }}</b> renglones.
+      Restaurar <b>reemplaza el índice completo</b>: los documentos agregados
+      después de exportar el respaldo se pierden.
+    </div>
+  {% endif %}
+  <div class="jumbotron pt-5 pb-2">
+    <form action="{% url 'restore-docs' %}" method="post" enctype="multipart/form-data" id="restore-docs-form">
+      {% csrf_token %}
+      <div class="form-group row">
+        <label for="id_csv" class="col-2 col-form-label text-right">{{ form.csv.label }}</label>
+        <div class="col-10">
+          {{ form.csv }}
+        </div>
+      </div>
+      <div class="form-group row">
+        <label for="id_pdfs" class="col-2 col-form-label text-right">{{ form.pdfs.label }}</label>
+        <div class="col-10">
+          {{ form.pdfs }}
+          <small class="form-text text-muted">
+            Opcional. Los PDF se guardan con su nombre tal cual: el respaldo los
+            referencia por ese nombre.
+          </small>
+        </div>
+      </div>
+      <div class="form-group row">
+        <div class="col-md-2 pt-2">
+          <a href="{% url 'list-docs' %}" class="badge badge-light">
+            <i class="fa fa-arrow-left"></i> Regresar
+          </a>
+        </div>
+        <div class="col col-md-3">
+          <button type="submit" class="btn btn-primary btn-block mt-2" id="restore-docs-btn">
+            Restaurar <i class="fa fa-database"></i>
+          </button>
+        </div>
+      </div>
+    </form>
+  </div>
+{% endblock %}

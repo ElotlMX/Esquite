@@ -138,11 +138,10 @@ def pdf_uploader(file, name):
         LOGGER.error(f"Nombre de PDF inválido::{name}")
         return False
     path_to_save = settings.BASE_DIR + settings.MEDIA_ROOT + name
-    while os.path.exists(path_to_save):
-        name = f"{stem}_{counter}{ext}"
-        path_to_save = settings.BASE_DIR + settings.MEDIA_ROOT + name
-        counter += 1
-    LOGGER.debug(f"Path de PDF:: {path_to_save}")
+    # Un despliegue nuevo no trae media/ y el respaldo la necesita desde el
+    # primer PDF
+    os.makedirs(os.path.dirname(path_to_save), exist_ok=True)
+    LOGGER.debug("Path de PDF::{}".format(path_to_save))
     with open(path_to_save, "wb+") as destination:
         destination.writelines(file.chunks())
     return name
@@ -864,9 +863,11 @@ def restore_from_csv(csv_path, es_client=None, index=None):
         # Con la línea final autoritativa la cuenta del payload es exacta; sin
         # ella (v1) los renglones omitidos por el bulk quedan fuera
         lines = int(markers["end"].get("rows", lines) or lines)
-    # ``stats_only=False`` garantiza una lista, aunque el tipo del helper sea
-    # ``int | list``
-    error_count = len(errors) if isinstance(errors, list) else errors
+    # ``stats_only=False`` produce una lista; se normaliza por si el helper
+    # cambia y devuelve solo conteos
+    if not isinstance(errors, list):
+        errors = [] if not errors else [{"error": str(errors)}]
+    error_count = len(errors)
     LOGGER.info(
         f"Restauración de {index}::renglones={lines}, indexados={success}, "
         f"errores={error_count}"

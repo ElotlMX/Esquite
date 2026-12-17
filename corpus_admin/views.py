@@ -9,12 +9,18 @@ from django.http import (
     StreamingHttpResponse,
 )
 from django.shortcuts import render
+from django.urls import reverse
 from elasticsearch import Elasticsearch
 from elasticsearch import exceptions as es_exceptions
 
 from searcher.helpers import data_processor, get_variants, query_kreator
 
-from .forms import AddDocumentDataForm, DocumentEditForm, NewDocumentForm
+from .forms import (
+    AddDocumentDataForm,
+    DocumentEditForm,
+    NewDocumentForm,
+    RestoreDocumentForm,
+)
 from .helpers import (
     BACKUP_ID_FIELD,
     backup_export_lines,
@@ -25,6 +31,9 @@ from .helpers import (
     get_document_info,
     get_index_config,
     pdf_uploader,
+    read_backup_metadata,
+    recreate_index,
+    restore_from_csv,
     save_csv_temporarily,
     update_config,
 )
@@ -355,6 +364,93 @@ def delete_doc(request):
         notification = f"{r['deleted']} líneas borradas de {document_id}"
         messages.info(request, notification)
         return HttpResponseRedirect("/corpus-admin/")
+
+
+def restore_docs(request):
+    """**Vista que restaura el corpus desde un respaldo**
+
+    El respaldo reemplaza el índice completo: el ``csv`` se guarda y se valida
+    por completo *antes* de borrar nada, así que cualquier error de datos se
+    reporta con el corpus intacto. Los PDF se guardan por su nombre porque el
+    respaldo los referencia sin guardar sus bytes.
+
+    Si la restauración se interrumpe, volver a subir el mismo archivo es la
+    recuperación: converge al mismo conteo de renglones.
+
+    * `:param request:` Objeto *HttpRequets* para pasar el estado de la app a
+        través del sistema
+    * `:type:` *HttpRequest*
+    """
+    total, _ = get_corpus_info(request)
+    form = RestoreDocumentForm(request.POST or None, request.FILES or None)
+
+    def render_form():
+        return render(
+            request,
+            "corpus-admin/restore-docs.html",
+            {"form": form, "total": total, "index": settings.INDEX},
+        )
+
+    if request.method == "POST":
+        if not form.is_valid():
+            messages.error(request, "Selecciona el archivo de respaldo")
+            return render_form()
+        csv_file = form.cleaned_data["csv"]
+        # MultipleFileField ya analizó todos los archivos seleccionados
+        pdf_files = form.cleaned_data["pdfs"]
+        if not csv_file.name.lower().endswith(".csv"):
+            messages.error(
+                request, "El archivo de respaldo debe ser en formato <code>.csv</code>"
+            )
+            return render_form()
+        for pdf in pdf_files:
+            if not pdf.name.lower().endswith(".pdf"):
+                messages.error(
+                    request, f"<b>{pdf.name}</b> no es un archivo <code>.pdf</code>"
+                )
+                return render_form()
+        csv_tmp_path = save_csv_temporarily(csv_file)
+        if not csv_tmp_path:
+            messages.error(request, "Error al procesar el archivo CSV en el servidor.")
+            return render_form()
+        try:
+            # Validar antes de tocar Elasticsearch: un respaldo truncado o
+            # corrupto se rechaza con el corpus intacto
+            try:
+                info = read_backup_metadata(csv_tmp_path)
+            except ValueError as e:
+                messages.error(request, str(e))
+                return render_form()
+            for pdf in pdf_files:
+                pdf_uploader(pdf, pdf.name)
+            recreate_index()
+            docs, rows, errors = restore_from_csv(csv_tmp_path)
+            notification = (
+                f"Respaldo restaurado: <b>{docs}</b> documentos y <b>{rows}</b> "
+                "renglones."
+            )
+            skipped = int(info["end"].get("skipped", 0) or 0)
+            if skipped:
+                notification += f" <b>{skipped}</b> renglones se omitieron al exportar."
+            messages.success(request, notification)
+            if errors:
+                messages.warning(
+                    request,
+                    f"<b>{len(errors)}</b> renglones no se pudieron indexar. "
+                    "Revisa el log del servidor.",
+                )
+            return HttpResponseRedirect(reverse("list-docs"))
+        except es_exceptions.ConnectionError:
+            messages.error(
+                request,
+                "No se pudo conectar a Elasticsearch durante la restauración. "
+                "Vuelve a subir el mismo respaldo para recuperarla.",
+            )
+            return render_form()
+        finally:
+            if csv_tmp_path and csv_tmp_path.exists():
+                csv_tmp_path.unlink()
+    return render_form()
 
 
 def export_data(request):

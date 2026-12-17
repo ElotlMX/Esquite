@@ -4,9 +4,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from django.test import override_settings
+from django.contrib.messages import get_messages
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import Client, SimpleTestCase, override_settings
+from django.urls import reverse
 
-from corpus_admin import helpers
+from corpus_admin import helpers, views
+from corpus_admin.forms import RestoreDocumentForm
 from corpus_admin.helpers import (
     backup_end_line,
     backup_export_lines,
@@ -535,6 +539,96 @@ class RestoreTests(unittest.TestCase):
         actions = record["actions"]
         self.assertEqual(actions[0]["l1"], "line A\nline B")
         self.assertFalse(Path(tmp.name).exists())  # el temporal se borra igual
+
+
+class RestoreFormTests(SimpleTestCase):
+    def test_restore_url_is_registered(self):
+        self.assertEqual(reverse("restore-docs"), "/corpus-admin/restore/")
+
+    def test_csv_is_required_and_pdfs_allow_many(self):
+        self.assertTrue(RestoreDocumentForm().fields["csv"].required)
+        self.assertFalse(RestoreDocumentForm().fields["pdfs"].required)
+        html = RestoreDocumentForm()["pdfs"].as_widget()
+        self.assertIn('name="pdfs"', html)
+        self.assertIn("multiple", html)
+        self.assertIn('accept=".pdf"', html)
+
+
+@override_settings(ALLOWED_HOSTS=["*"], ROOT_URLCONF="esquite.urls")
+class RestoreViewTests(SimpleTestCase):
+    """Flujo de la vista con Elasticsearch simulado: la prueba real de orden
+    es que nada se borra cuando el respaldo se rechaza"""
+
+    def setUp(self):
+        self.client = Client()
+        hits = [
+            hit("id1", document_id="d1", document_name="D", l1="a", l2="b"),
+            hit("id2", document_id="d2", document_name="D2", l1="c", l2="d"),
+        ]
+        path, text = export_to_file(FakeElasticsearch(hits))
+        self.addCleanup(path.unlink)
+        self.backup_bytes = text.encode("utf-8")
+
+    def post_restore(self, csv_bytes=None, csv_name="bkp.csv", pdfs=()):
+        csv_bytes = self.backup_bytes if csv_bytes is None else csv_bytes
+        files = {"csv": SimpleUploadedFile(csv_name, csv_bytes)}
+        if pdfs:
+            # lista = varios archivos bajo el mismo campo, como un input
+            # multiple real
+            files["pdfs"] = [SimpleUploadedFile(name, b"%PDF-1.4") for name in pdfs]
+        recorder = {"calls": []}
+
+        def record(name):
+            def call(*args, **kwargs):
+                recorder["calls"].append(name)
+
+            return call
+
+        # read_backup_metadata se queda real: es la prueba de que un respaldo
+        # malo se rechaza antes de tocar Elasticsearch
+        with (
+            mock.patch.object(views, "get_corpus_info", lambda request: (0, [])),
+            mock.patch.object(views, "pdf_uploader", record("pdf")),
+            mock.patch.object(views, "recreate_index", record("recreate")),
+            mock.patch.object(views, "restore_from_csv", lambda path: (2, 2, [])),
+        ):
+            response = self.client.post(reverse("restore-docs"), files)
+        return response, recorder
+
+    def messages_of(self, response):
+        return [m.message for m in get_messages(response.wsgi_request)]
+
+    def test_get_renders_the_form(self):
+        with mock.patch.object(views, "get_corpus_info", lambda request: (0, [])):
+            response = self.client.get(reverse("restore-docs"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Restaurar respaldo")
+
+    def test_valid_backup_recreates_then_restores_and_redirects(self):
+        response, recorder = self.post_restore(pdfs=("a.pdf", "b.pdf"))
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], reverse("list-docs"))
+        # los dos PDF viajan por getlist, no solo el del cleaned_data
+        self.assertEqual(recorder["calls"], ["pdf", "pdf", "recreate"])
+        text = " ".join(self.messages_of(response))
+        self.assertIn("Respaldo restaurado", text)
+
+    def test_truncated_backup_is_rejected_before_touching_elasticsearch(self):
+        truncated = self.backup_bytes.split(b"#esquite-end:")[0]
+        response, recorder = self.post_restore(csv_bytes=truncated)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(recorder["calls"], [])  # ni pdf ni recreate
+        self.assertIn("truncado", " ".join(self.messages_of(response)))
+
+    def test_non_csv_extension_is_rejected(self):
+        response, recorder = self.post_restore(csv_name="bkp.txt")
+        self.assertEqual(recorder["calls"], [])
+        self.assertIn(".csv", " ".join(self.messages_of(response)))
+
+    def test_non_pdf_in_pdfs_is_rejected(self):
+        response, recorder = self.post_restore(pdfs=("veneno.txt",))
+        self.assertEqual(recorder["calls"], [])
+        self.assertIn("veneno.txt", " ".join(self.messages_of(response)))
 
 
 if __name__ == "__main__":
