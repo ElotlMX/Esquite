@@ -2,13 +2,19 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from django.test import override_settings
+
+from corpus_admin import helpers
 from corpus_admin.helpers import (
     backup_end_line,
     backup_export_lines,
     backup_metadata_line,
     parse_backup_line,
     read_backup_metadata,
+    recreate_index,
+    restore_from_csv,
 )
 
 
@@ -343,6 +349,192 @@ class BackupValidationTests(unittest.TestCase):
             self.assertIn("corrupto", str(ctx.exception))
         finally:
             path.unlink()
+
+
+class FakeIndices:
+    """Registro de llamadas a ``indices`` para probar la recreación"""
+
+    def __init__(self):
+        self.calls = []
+
+    def delete(self, **kwargs):
+        self.calls.append(("delete", kwargs))
+
+    def create(self, **kwargs):
+        self.calls.append(("create", kwargs))
+
+
+class FakeClient:
+    def __init__(self):
+        self.indices = FakeIndices()
+
+
+def fake_bulk(record):
+    """Sustituto de ``bulk`` que guarda las acciones y las cuenta"""
+
+    def bulk(es_client, actions, **kwargs):
+        record["actions"] = list(actions)
+        record["kwargs"] = kwargs
+        return len(record["actions"]), []
+
+    return bulk
+
+
+class RestoreTests(unittest.TestCase):
+    def export(self, hits, **kwargs):
+        client = FakeElasticsearch(hits, **kwargs)
+        path, _ = export_to_file(client)
+        self.addCleanup(path.unlink)
+        return path
+
+    def test_restore_sends_ids_strips_variant_and_counts_documents(self):
+        path = self.export(
+            [
+                hit(
+                    "id1",
+                    document_id="d1",
+                    document_name="D",
+                    l1="a",
+                    l2="b",
+                    variant=" nci ",
+                ),
+                hit(
+                    "id2",
+                    document_id="d1",
+                    document_name="D",
+                    l1="c",
+                    l2="d",
+                    variant="nci",
+                ),
+                hit(
+                    "id3",
+                    document_id="d2",
+                    document_name="D2",
+                    l1="e",
+                    l2="f",
+                    variant="",
+                ),
+            ]
+        )
+        record = {}
+        with mock.patch.object(helpers, "bulk", fake_bulk(record)):
+            docs, lines, errors = restore_from_csv(path, es_client=FakeClient())
+        self.assertEqual((docs, lines, errors), (2, 3, []))
+        actions = record["actions"]
+        self.assertEqual([a["_id"] for a in actions], ["id1", "id2", "id3"])
+        self.assertEqual([a["variant"] for a in actions], ["nci", "nci", ""])
+        self.assertTrue(all(a["_index"] == "default" for a in actions))
+        knobs = record["kwargs"]
+        self.assertEqual(knobs["chunk_size"], 500)
+        self.assertFalse(knobs["raise_on_error"])
+        self.assertFalse(knobs["stats_only"])
+
+    def test_v1_restore_lets_elasticsearch_assign_ids(self):
+        path = self.export(
+            [hit("id1", document_id="d1", document_name="D", l1="a", l2="b")]
+        )
+        text = path.read_text(encoding="utf-8")
+        # Respaldo v1: sin línea de metadatos y sin columna ``_id``
+        lines = [ln for ln in text.splitlines(keepends=True) if not ln.startswith("#")]
+        lines[0] = lines[0][len("_id,") :]
+        data = [ln[ln.index(",") + 1 :] for ln in lines[1:]]
+        path.write_text(lines[0] + "".join(data), encoding="utf-8")
+        record = {}
+        with mock.patch.object(helpers, "bulk", fake_bulk(record)):
+            docs, rows, _ = restore_from_csv(path, es_client=FakeClient())
+        self.assertEqual((docs, rows), (1, 1))
+        self.assertNotIn("_id", record["actions"][0])
+
+    def test_blank_line_inside_quoted_field_survives_restore(self):
+        # La regla de parseo: descartar registros vacíos DESPUÉS de parsear,
+        # nunca filtrar renglones físicos antes
+        path = self.export(
+            [
+                hit(
+                    "id1",
+                    document_id="d1",
+                    document_name="D",
+                    l1="parrafo uno\n\nparrafo dos",
+                    l2="b",
+                )
+            ]
+        )
+        record = {}
+        with mock.patch.object(helpers, "bulk", fake_bulk(record)):
+            restore_from_csv(path, es_client=FakeClient())
+        self.assertEqual(record["actions"][0]["l1"], "parrafo uno\n\nparrafo dos")
+
+    def test_invalid_version_marker_raises_spanish_error(self):
+        tmp = tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False, encoding="utf-8", newline=""
+        )
+        tmp.write(
+            "#esquite-backup:version=beta;index=default\n"
+            "document_id,document_name,l1,l2\nd,D,a,b\n"
+        )
+        tmp.close()
+        path = Path(tmp.name)
+        self.addCleanup(path.unlink)
+        with self.assertRaises(ValueError) as ctx:
+            read_backup_metadata(path)
+        self.assertIn("versión inválida", str(ctx.exception))
+
+    def test_recreate_index_bakes_settings_without_mutating_config(self):
+        client = FakeClient()
+        config = {"settings": {"index": {"number_of_shards": 1}}, "mappings": {}}
+        recreate_index(client, index="default", config=config)
+        (kind_delete, kwargs_delete), (kind_create, kwargs_create) = (
+            client.indices.calls
+        )
+        self.assertEqual((kind_delete, kind_create), ("delete", "create"))
+        self.assertTrue(kwargs_delete["ignore_unavailable"])
+        index_settings = kwargs_create["body"]["settings"]["index"]
+        self.assertEqual(index_settings["refresh_interval"], "-1")
+        self.assertEqual(index_settings["number_of_replicas"], 0)
+        self.assertEqual(index_settings["number_of_shards"], 1)
+        # La configuración original no se muta: el siguiente create la recibe limpia
+        self.assertNotIn("refresh_interval", config["settings"]["index"])
+
+    @override_settings(BASE_DIR="/tmp", MEDIA_ROOT="/esquite-media-test/")
+    def test_pdf_uploader_refuses_traversal_names(self):
+        import io
+        import shutil
+
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        media = Path("/tmp/esquite-media-test")
+        shutil.rmtree(media, ignore_errors=True)
+        media.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(shutil.rmtree, media, ignore_errors=True)
+        good = helpers.pdf_uploader(
+            SimpleUploadedFile("mi doc.pdf", b"%PDF-1.4"), "mi doc.pdf"
+        )
+        self.assertTrue(good)
+        self.assertTrue((media / "mi doc.pdf").exists())
+        self.addCleanup((media / "mi doc.pdf").unlink)
+        self.assertFalse(helpers.pdf_uploader(io.BytesIO(b"x"), ".."))
+        # El nombre se sanea con basename: se conserva el archivo pero dentro
+        # de MEDIA_ROOT, nunca fuera
+        self.assertTrue(
+            helpers.pdf_uploader(SimpleUploadedFile("v.pdf", b"%PDF"), "../veneno.pdf")
+        )
+        self.assertTrue((media / "veneno.pdf").exists())
+        self.addCleanup((media / "veneno.pdf").unlink)
+
+    def test_csv_uploader_counts_records_not_physical_fragments(self):
+        # Bug 2.1: un campo multilínea era dividido y contaba doble
+        tmp = tempfile.NamedTemporaryFile(
+            "w", suffix=".csv", delete=False, encoding="utf-8", newline=""
+        )
+        tmp.write('l1,l2,variant\n"line A\nline B",otomi,nci\nsegundo,otro,nci\n')
+        tmp.close()
+        record = {}
+        with mock.patch.object(helpers, "bulk", fake_bulk(record)):
+            rows = helpers.csv_uploader(tmp.name, "Doc", "x.pdf", doc_id="d1")
+        self.assertEqual(rows, 2)
+        actions = record["actions"]
+        self.assertEqual(actions[0]["l1"], "line A\nline B")
+        self.assertFalse(Path(tmp.name).exists())  # el temporal se borra igual
 
 
 if __name__ == "__main__":

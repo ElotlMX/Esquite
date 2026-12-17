@@ -1,3 +1,4 @@
+import copy
 import csv
 import datetime
 import hashlib
@@ -35,6 +36,9 @@ BACKUP_ID_FIELD = "_id"
 BACKUP_REQUIRED_FIELDS = ("document_id", "document_name", "l1", "l2")
 # Renglones por lote al expulsar datos con scroll
 EXPORT_SCROLL_SIZE = 1000
+# Renglones por petición al restaurar: los campos de texto miden kilómetros,
+# lotes chicos mantienen cada petición de bulk pequeña
+RESTORE_BULK_CHUNK_SIZE = 500
 
 
 class _CsvLineBuffer:
@@ -126,9 +130,13 @@ def pdf_uploader(file, name):
         sobrescribirlo
     :rtype: str
     """
-    LOGGER.info(f"Subiendo archivo PDF:: {name}")
-    stem, ext = os.path.splitext(name)
-    counter = 1
+    LOGGER.info("Subiendo archivo PDF::{}".format(name))
+    # El nombre llega del cliente: sin el basename, "../../x.pdf" escribiría
+    # fuera de MEDIA_ROOT
+    name = os.path.basename(name)
+    if name in ("", ".", ".."):
+        LOGGER.error(f"Nombre de PDF inválido::{name}")
+        return False
     path_to_save = settings.BASE_DIR + settings.MEDIA_ROOT + name
     while os.path.exists(path_to_save):
         name = f"{stem}_{counter}{ext}"
@@ -285,28 +293,37 @@ def csv_uploader(csv_path, doc_name, pdf_file, doc_id="", extra_fields=False):
     LOGGER.info(f"Subiendo nuevo CSV::{csv_path}")
     # Subiendo al indice de Elasticsearch
     LOGGER.info(f"Subiendo al indice de Elasticsearch::{settings.INDEX}")
-    header, csv_data = csv_reader(csv_path)
-
     # Si no existe el documento se crea un nuevo id
     if not doc_id:
         doc_id = str(uuid.uuid4()).replace("-", "")[:24]
-
+    # El archivo se recorre como objeto de texto y se descarta cada registro
+    # vacío despues de analizarlo: dividir el contenido por "\n" destruiría los
+    # campos entre comillas que contienen saltos de línea
+    rows = []
+    header = None
+    with open(csv_path, "r", encoding="utf-8", newline="") as f:
+        for record in csv.reader(f):
+            if not record:
+                continue
+            if header is None:
+                header = [field.strip().lower() for field in record]
+                continue
+            rows.append(record)
     if extra_fields:
         # Toma en cuenta los campos del header del csv
-        fields = header
+        fields = header or []
     else:
         # Agrega solo los campos existentes en el indice
         fields = get_index_config()["mappings"]["properties"]
-        fields = set(header).intersection(set(fields))
-
-    # Convierte el contenido del csv en una lista de lineas
-    rows = csv_data.split("\n")
+        fields = set(header or []).intersection(set(fields))
     res = bulk(es, data_generator(rows, fields, doc_name, pdf_file, doc_id, header))
     LOGGER.info(f"Lineas agreadas::{res[0]}")
     if res[1]:
         LOGGER.warning(f"Lineas erroneas::{res[1]}")
     LOGGER.debug(f"Eliminando csv temporal::{csv_path}")
     os.remove(csv_path)
+    # Se cuentan registros, no fragmentos físicos: un campo multilínea sigue
+    # siendo un renglón
     return len(rows)
 
 
@@ -320,7 +337,7 @@ def data_generator(
 ):
     """**Genera los datos a ser indexados**
 
-    :param data_rows: Lista de lineas del archivo csv
+    :param data_rows: Registros ya analizados del archivo csv
     :type data_rows: list
     :param fields: Columnas del csv
     :type fields: list
@@ -335,26 +352,21 @@ def data_generator(
     :yield: Diccionario con los datos a indexar
     :rtype: dict
     """
-    for text in csv.reader(data_rows, delimiter=",", quotechar='"'):
-        # Check blank line
-        if text:
-            # If there are text in lang 1 and lang 2 then index data
-            if text[header.index("l1")] and text[header.index("l2")]:
-                document = {
-                    "_index": settings.INDEX,
-                    "pdf_file": pdf_file,
-                    "document_id": doc_id,
-                    "document_name": doc_name,
-                }
-                for field in fields:
-                    if field in ["document_name", "pdf_file", "document_id"]:
-                        continue
-                    else:
-                        document[field] = text[header.index(field)]
-                yield document
-        else:
-            msg = "Omitiendo linea en blanco"
-            LOGGER.warning(msg)
+    for text in data_rows:
+        # If there are text in lang 1 and lang 2 then index data
+        if text[header.index("l1")] and text[header.index("l2")]:
+            document = {
+                "_index": settings.INDEX,
+                "pdf_file": pdf_file,
+                "document_id": doc_id,
+                "document_name": doc_name,
+            }
+            for field in fields:
+                if field in ["document_name", "pdf_file", "document_id"]:
+                    continue
+                else:
+                    document[field] = text[header.index(field)]
+            yield document
 
 
 def get_document_info(_id):
@@ -453,6 +465,11 @@ def get_index_config():
         with open("elastic-config.json") as json_file:
             configs = json.loads(json_file.read())
     return configs
+
+
+# Ajustes del índice nuevo durante una restauración: sin refrescados ni réplicas
+# mientras se carga el corpus completo; se revierten al terminar
+RESTORE_INDEX_SETTINGS = {"refresh_interval": "-1", "number_of_replicas": 0}
 
 
 def backup_metadata_line(index, rows, exported, sha256="", skipped=0):
@@ -590,7 +607,13 @@ def read_backup_metadata(csv_path):
     meta, end = markers["header"], markers["end"]
     if header is None:
         raise ValueError("El respaldo está vacío: no contiene cabecera.")
-    version = int(meta.get("version", 1) or 1)
+    try:
+        version = int(meta.get("version", 1) or 1)
+    except ValueError:
+        raise ValueError(
+            "La línea de metadatos del respaldo declara una versión inválida: "
+            f"{meta.get('version')!r}."
+        ) from None
     if version > BACKUP_VERSION:
         raise ValueError(
             f"El respaldo es de la versión {version} y esta versión de "
@@ -600,6 +623,18 @@ def read_backup_metadata(csv_path):
     if missing:
         raise ValueError(
             "Al respaldo le faltan columnas obligatorias: " + ", ".join(missing)
+        )
+    # El índice es dinámico: una columna desconocida crearía un campo nuevo con
+    # el analizador equivocado, así que se rechaza antes de tocar Elasticsearch
+    allowed_fields = {BACKUP_ID_FIELD} | set(
+        get_index_config()["mappings"]["properties"]
+    )
+    unknown = [field for field in header if field not in allowed_fields]
+    if unknown:
+        raise ValueError(
+            "El respaldo tiene columnas que no existen en el índice: "
+            + ", ".join(unknown)
+            + ". Configure los campos adicionales antes de restaurar."
         )
     # Un respaldo sin línea de metadatos es versión 1: se acepta sin validar el
     # conteo, porque ese formato nunca lo incluyó
@@ -726,3 +761,114 @@ def backup_export_lines(
                 es_client.clear_scroll(scroll_id=scroll_id)
             except Exception as e:  # noqa: BLE001 - liberar recursos es secundario
                 LOGGER.warning(f"No se pudo liberar el scroll del respaldo::{e}")
+
+
+def recreate_index(es_client=None, index=None, config=None):
+    """**Borra el índice y lo crea de nuevo con la configuración actual**
+
+    La restauración reemplaza el índice completo: borrar y recrear es más
+    barato que ``delete_by_query`` (que escribe una tumba por documento) y
+    permite hornear los ajustes de carga del restore en el índice nuevo.
+    Entren medio proceso solo deja el índice inexistente hasta volver a
+    restaurar, que es la recuperación de siempre.
+
+    :param es_client: Cliente de ``Elasticsearch``, el módulo por defecto
+    :type: ``Elasticsearch``
+    :param index: Índice a recrear, ``settings.INDEX`` por defecto
+    :type: str
+    :param config: Configuración del índice, ``get_index_config()`` por defecto
+    :type: dict
+    """
+    es_client = es_client or es
+    index = index or settings.INDEX
+    body = copy.deepcopy(config if config is not None else get_index_config())
+    body.setdefault("settings", {}).setdefault("index", {}).update(
+        RESTORE_INDEX_SETTINGS
+    )
+    # ``ignore_unavailable`` cubre el índice inexistente (morrer entre borrar y
+    # crear de un restore anterior)
+    es_client.indices.delete(index=index, ignore_unavailable=True)
+    es_client.indices.create(index=index, body=body)
+    LOGGER.info(f"Índice recreado::{index}")
+
+
+def restore_from_csv(csv_path, es_client=None, index=None):
+    """**Restaura el corpus completo desde un archivo de respaldo**
+
+    El respaldo se analiza como objeto de texto y los registros vacíos se
+    descartan *después* de parsearlos: un campo entre comillas puede contener
+    renglones en blanco legales y filtrar renglones físicos destruiría el
+    texto. Cada registro se envía tal cual (con su ``_id`` si el respaldo lo
+    declara; ``l1`` vacío es válido y sí se indexa, a diferencia de la carga
+    normal de CSV).
+
+    :param csv_path: Ruta al archivo ``csv`` de respaldo, ya validado con
+        :func:`read_backup_metadata`
+    :type csv_path: Path
+    :param es_client: Cliente de ``Elasticsearch``, el módulo por defecto
+    :type: ``Elasticsearch``
+    :param index: Índice destino, ``settings.INDEX`` por defecto
+    :type: str
+    :return: ``(documentos, renglones, errores)`` donde ``documentos`` cuenta
+        los ``document_id`` distintos del archivo y ``errores`` es la lista de
+        reacciones fallidas del ``bulk``
+    :rtype: tuple
+    """
+    es_client = es_client or es
+    index = index or settings.INDEX
+    csv.field_size_limit(10**9)
+    markers = {"header": {}, "end": {}}
+    # Se cuentan documentos y renglones al generar las acciones: las reacciones
+    # del bulk no devuelven el ``_source``, así que ahí no están los datos
+    document_ids = set()
+    sent_rows = 0
+
+    def actions():
+        nonlocal sent_rows
+        # ``_backup_payload_lines`` ya retira los marcadores; aquí solo se
+        # descartan registros vacíos después de parsearlos
+        records = csv.reader(_backup_payload_lines(csv_path, markers))
+        header = None
+        for record in records:
+            if not record:
+                continue
+            if header is None:
+                header = [field.strip().lower() for field in record]
+                continue
+            doc = dict(zip(header, record))
+            if doc.get("variant"):
+                doc["variant"] = doc["variant"].strip()
+            row_id = doc.pop(BACKUP_ID_FIELD, None)
+            action = {"_op_type": "index", "_index": index}
+            # Sin columna ``_id`` (versión 1) Elasticsearch asigna id: el
+            # índice se recrea en cada restore, así que converger no
+            # depende del id
+            if row_id:
+                action["_id"] = row_id
+            action.update(doc)
+            sent_rows += 1
+            if doc.get("document_id"):
+                document_ids.add(doc["document_id"])
+            yield action
+
+    success, errors = bulk(
+        es_client,
+        actions(),
+        chunk_size=RESTORE_BULK_CHUNK_SIZE,
+        request_timeout=60,
+        raise_on_error=False,
+        stats_only=False,
+    )
+    lines = sent_rows
+    if markers["end"]:
+        # Con la línea final autoritativa la cuenta del payload es exacta; sin
+        # ella (v1) los renglones omitidos por el bulk quedan fuera
+        lines = int(markers["end"].get("rows", lines) or lines)
+    # ``stats_only=False`` garantiza una lista, aunque el tipo del helper sea
+    # ``int | list``
+    error_count = len(errors) if isinstance(errors, list) else errors
+    LOGGER.info(
+        f"Restauración de {index}::renglones={lines}, indexados={success}, "
+        f"errores={error_count}"
+    )
+    return len(document_ids), lines, errors
