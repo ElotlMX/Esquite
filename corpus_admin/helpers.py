@@ -1,4 +1,6 @@
 import csv
+import datetime
+import hashlib
 import json
 import logging
 import os
@@ -18,6 +20,42 @@ LOGGER = logging.getLogger(__name__)
 
 # Cliente de `elasticsearch`
 es = Elasticsearch([settings.ELASTIC_URL])
+
+# Versiones del formato de respaldo. La versión 1 es el ``csv`` plano que
+# exportaba Esquite hasta ahora: cabecera con los campos del índice y un
+# renglón por documento, sin el ``_id`` de Elasticsearch. La versión 2 agrega
+# una línea de metadatos, la columna ``_id`` y una línea final autoritativa.
+BACKUP_VERSION = 2
+BACKUP_PREFIX = "#esquite-backup:"
+BACKUP_END_PREFIX = "#esquite-end:"
+# Columna con el ``_id`` de Elasticsearch. Sin ella un restore solo puede
+# appendear renglones (ver docs/design/restore-backup-plan.md, sección 3)
+BACKUP_ID_FIELD = "_id"
+# Campos mínimos sin los cuales un respaldo no se puede restaurar
+BACKUP_REQUIRED_FIELDS = ("document_id", "document_name", "l1", "l2")
+# Renglones por lote al expulsar datos con scroll
+EXPORT_SCROLL_SIZE = 1000
+
+
+class _CsvLineBuffer:
+    """**Adaptador que permite usar ``csv.writer`` con un generador**
+
+    ``csv.writer`` escribe en un objeto con método ``write``. Este acumulador
+    expone el último renglón generado para que el llamador lo transmita y lo
+    incluya en la suma de verificación.
+    """
+
+    def __init__(self):
+        self.line = ""
+
+    def write(self, value):
+        self.line += value
+        return len(value)
+
+    def pop(self):
+        """Devuelve el renglón acumulado y limpia el buffer"""
+        line, self.line = self.line, ""
+        return line
 
 
 def get_corpus_info(request):
@@ -415,3 +453,276 @@ def get_index_config():
         with open("elastic-config.json") as json_file:
             configs = json.loads(json_file.read())
     return configs
+
+
+def backup_metadata_line(index, rows, exported, sha256="", skipped=0):
+    """**Construye la línea de metadatos de un respaldo**
+
+    La línea inicia con ``#`` para que ningún analizador de ``csv`` la
+    confunda con un renglón de datos.
+
+    :param index: Nombre del índice de ``Elasticsearch`` respaldado
+    :type: str
+    :param rows: Renglones del respaldo, o ``None`` si aún no se conocen
+    :type: int
+    :param exported: Marca de tiempo de la exportación en formato ISO-8601
+    :type: str
+    :param sha256: Suma de verificación del payload, vacía si no se calcula
+    :type: str
+    :param skipped: Renglones omitidos por carecer de ``l1`` o ``l2``
+    :type: int
+    :return: La línea de metadatos terminada en salto de línea
+    :rtype: str
+    """
+    fields = [f"version={BACKUP_VERSION}", f"index={index}"]
+    # Al exportar en StreamingHttpResponse el conteo se desconoce hasta el
+    # final, así que se omite y la línea final queda como cifra autoritativa
+    if rows is not None:
+        fields.append(f"rows={rows}")
+    if skipped:
+        fields.append(f"skipped={skipped}")
+    fields.append(f"exported={exported}")
+    if sha256:
+        fields.append(f"sha256={sha256}")
+    return BACKUP_PREFIX + ";".join(fields) + "\n"
+
+
+def backup_end_line(rows, skipped=0, sha256=""):
+    """**Construye la línea final autoritativa de un respaldo**
+
+    Un respaldo truncado carece de esta línea o su conteo no coincide, lo que
+    permite rechazarlo antes de tocar ``Elasticsearch``.
+
+    :param rows: Renglones de datos escritos en el respaldo
+    :type: int
+    :param skipped: Renglones omitidos por carecer de ``l1`` o ``l2``
+    :type: int
+    :param sha256: Suma de verificación del payload
+    :type: str
+    :return: La línea final terminada en salto de línea
+    :rtype: str
+    """
+    fields = [f"rows={rows}", f"skipped={skipped}"]
+    if sha256:
+        fields.append(f"sha256={sha256}")
+    return BACKUP_END_PREFIX + ";".join(fields) + "\n"
+
+
+def parse_backup_line(line):
+    """**Analiza una línea de metadatos o final de un respaldo**
+
+    :param line: Línea que inicia con ``#esquite-backup:`` o ``#esquite-end:``
+    :type: str
+    :return: ``(kind, metadata)`` donde ``kind`` es ``"header"``, ``"end"`` o
+        ``None`` si la línea no es un marcador de respaldo
+    :rtype: tuple
+    """
+    line = line.strip()
+    for prefix, kind in (
+        (BACKUP_PREFIX, "header"),
+        (BACKUP_END_PREFIX, "end"),
+    ):
+        if line.startswith(prefix):
+            metadata = {}
+            for pair in line[len(prefix) :].split(";"):
+                if not pair:
+                    continue
+                key, _, value = pair.partition("=")
+                metadata[key.strip()] = value.strip()
+            return kind, metadata
+    return None, {}
+
+
+def _backup_payload_lines(csv_path, markers):
+    """**Genera las líneas de datos de un respaldo, sin sus marcadores**
+
+    Las líneas de metadatos y la línea final se depositan en el diccionario
+    ``markers`` (claves ``"header"`` y ``"end"``) para que el llamador las lea
+    sin acumular el archivo en memoria.
+
+    :param csv_path: Ruta al archivo ``csv`` de respaldo
+    :type: Path
+    :param markers: Diccionario a llenar con los marcadores encontrados
+    :type: dict
+    :return: Generador de líneas crudas de cabecera y datos
+    :rtype: generator
+    """
+    with open(csv_path, "r", encoding="utf-8", newline="") as backup_file:
+        for raw_line in backup_file:
+            kind, parsed = parse_backup_line(raw_line)
+            if kind in markers:
+                markers[kind] = parsed
+                continue
+            yield raw_line
+
+
+def read_backup_metadata(csv_path):
+    """**Valida la estructura de un respaldo antes de restaurarlo**
+
+    Verifica el salto de versión, las columnas obligatorias, que el conteo de
+    renglones de la línea final coincida con los renglones presentes y, si el
+    respaldo declara una suma de verificación, que el payload no esté alterado.
+    Un archivo truncado se detecta aquí, no a mitad de la carga.
+
+    Los renglones se cuentan como registros ``csv``, no como líneas físicas: un
+    campo entre comillas puede contener saltos de línea. Todo el recorrido es
+    por streaming, sin cargar el respaldo en memoria.
+
+    :param csv_path: Ruta al archivo ``csv`` de respaldo
+    :type: Path
+    :return: ``{"version", "header", "meta", "end", "data_rows", "has_id"}``
+    :rtype: dict
+    :raises ValueError: Si el respaldo está truncado, corrupto o le faltan
+        columnas
+    """
+    csv.field_size_limit(10**9)
+    markers = {"header": {}, "end": {}}
+    header = None
+    data_rows = 0
+    reader = csv.reader(
+        line for line in _backup_payload_lines(csv_path, markers) if line.strip()
+    )
+    for position, record in enumerate(reader):
+        if position == 0:
+            header = [field.strip().lower() for field in record]
+        else:
+            data_rows += 1
+    meta, end = markers["header"], markers["end"]
+    if header is None:
+        raise ValueError("El respaldo está vacío: no contiene cabecera.")
+    version = int(meta.get("version", 1) or 1)
+    if version > BACKUP_VERSION:
+        raise ValueError(
+            f"El respaldo es de la versión {version} y esta versión de "
+            f"Esquite soporta hasta la {BACKUP_VERSION}. Actualiza la aplicación."
+        )
+    missing = [field for field in BACKUP_REQUIRED_FIELDS if field not in header]
+    if missing:
+        raise ValueError(
+            "Al respaldo le faltan columnas obligatorias: " + ", ".join(missing)
+        )
+    # Un respaldo sin línea de metadatos es versión 1: se acepta sin validar el
+    # conteo, porque ese formato nunca lo incluyó
+    if meta:
+        # En la versión 2 la línea final es la única prueba autoritativa de que
+        # el archivo no llegó truncado
+        if not end:
+            raise ValueError(
+                "El respaldo está truncado: no tiene la línea final "
+                f"{BACKUP_END_PREFIX}. Vuelve a exportar los datos."
+            )
+        declared_rows = int(end.get("rows", -1) or -1)
+        if declared_rows != data_rows:
+            raise ValueError(
+                "El respaldo está truncado: la línea final declara "
+                f"{declared_rows} renglones y el archivo contiene {data_rows}."
+            )
+    digest = hashlib.sha256()
+    quotes = 0
+    for line in _backup_payload_lines(csv_path, {"header": {}, "end": {}}):
+        digest.update(line.encode("utf-8"))
+        quotes += line.count('"')
+    payload_sha = digest.hexdigest()
+    # Las comillas de cierre siempre aparecen en pares (los campos escapados se
+    # duplican), así que una cuenta nones indica un campo cortado
+    if meta and quotes % 2:
+        raise ValueError(
+            "El respaldo está truncado: el payload termina a mitad de un campo "
+            "entre comillas."
+        )
+    declared_sha = end.get("sha256") or meta.get("sha256")
+    if declared_sha and declared_sha != payload_sha:
+        raise ValueError(
+            "El respaldo está corrupto: la suma de verificación no coincide. "
+            "El archivo se alteró o se transmitió a medias."
+        )
+    return {
+        "version": version,
+        "header": header,
+        "meta": meta,
+        "end": end,
+        "data_rows": data_rows,
+        "has_id": BACKUP_ID_FIELD in header,
+    }
+
+
+def backup_export_lines(
+    es_client, index, csv_header, scroll_size=EXPORT_SCROLL_SIZE, exported=None
+):
+    """**Genera las líneas de un respaldo en formato v2, sin acumular nada**
+
+    Expulsa el índice con ``scroll`` y escribe cada lote en cuanto llega, de
+    modo que la memoria usada no crece con el tamaño del corpus. La primera
+    línea son los metadatos, después la cabecera (con ``_id`` como primera
+    columna), los renglones de datos y al final la línea autoritativa con el
+    conteo y la suma de verificación.
+
+    El conteo y el ``sha256`` solo pueden escribirse al final, así que la línea
+    de metadatos no los incluye: la línea final es la cifra autoritativa.
+
+    :param es_client: Cliente de ``Elasticsearch``
+    :type: ``Elasticsearch``
+    :param index: Índice a respaldar
+    :type: str
+    :param csv_header: Cabecera del respaldo, ya con ``_id`` como primer campo
+    :type: list
+    :param scroll_size: Renglones por lote de ``scroll``
+    :type: int
+    :param exported: Marca de tiempo ISO-8601 para la cabecera
+    :type: str
+    :return: Generador de líneas de texto, cada una terminada en ``\\n``
+    :rtype: generator
+    """
+    if exported is None:
+        exported = datetime.datetime.now().isoformat(timespec="seconds")
+    digest = hashlib.sha256()
+    buffer = _CsvLineBuffer()
+    writer = csv.writer(buffer, lineterminator="\n")
+
+    def emit(row):
+        """Escribe un renglón, lo incluye en el hash y lo devuelve"""
+        writer.writerow(row)
+        line = buffer.pop()
+        digest.update(line.encode("utf-8"))
+        return line
+
+    yield backup_metadata_line(index=index, rows=None, exported=exported)
+    yield emit(list(csv_header))
+
+    rows = 0
+    skipped = 0
+    scroll_id = None
+    query = {"query": {"match_all": {}}}
+    try:
+        response = es_client.search(
+            index=index, body=query, scroll="1m", size=scroll_size
+        )
+        while True:
+            hits = response["hits"]["hits"]
+            scroll_id = response.get("_scroll_id", scroll_id)
+            if not hits:
+                break
+            for hit in hits:
+                data = hit["_source"]
+                if "l1" not in data or "l2" not in data:
+                    LOGGER.warning(f"Linea {hit['_id']} en blanco. Se omite")
+                    skipped += 1
+                    continue
+                row = ["" for _ in csv_header]
+                row[0] = hit["_id"]
+                for field, value in data.items():
+                    if field in csv_header:
+                        row[csv_header.index(field)] = value
+                yield emit(row)
+                rows += 1
+            # Se avanza por lotes: si un documento se borra durante el scroll el
+            # ciclo termina cuando un lote llega vacío, sin depender del total
+            response = es_client.scroll(scroll_id=scroll_id, scroll="1m")
+        yield backup_end_line(rows=rows, skipped=skipped, sha256=digest.hexdigest())
+        LOGGER.info(f"Respaldo de {index}::renglones={rows}, omitidos={skipped}")
+    finally:
+        if scroll_id:
+            try:
+                es_client.clear_scroll(scroll_id=scroll_id)
+            except Exception as e:  # noqa: BLE001 - liberar recursos es secundario
+                LOGGER.warning(f"No se pudo liberar el scroll del respaldo::{e}")

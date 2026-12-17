@@ -4,7 +4,11 @@ import logging
 
 from django.conf import settings
 from django.contrib import messages
-from django.http import HttpResponse, HttpResponseRedirect
+from django.http import (
+    HttpResponseBadRequest,
+    HttpResponseRedirect,
+    StreamingHttpResponse,
+)
 from django.shortcuts import render
 from elasticsearch import Elasticsearch
 from elasticsearch import exceptions as es_exceptions
@@ -13,6 +17,8 @@ from searcher.helpers import data_processor, get_variants, query_kreator
 
 from .forms import AddDocumentDataForm, DocumentEditForm, NewDocumentForm
 from .helpers import (
+    BACKUP_ID_FIELD,
+    backup_export_lines,
     check_extra_fields,
     csv_reader,
     csv_uploader,
@@ -359,49 +365,36 @@ def export_data(request):
     Se genera un respaldo de la base de datos en formato ``csv`` con el que se
     puede restaurar en otro índice de Elasticsearch.
 
+    El respaldo es de la versión 2: una línea de metadatos, la cabecera con la
+    columna ``_id`` de Elasticsearch como primer campo, un renglón por
+    documento y una línea final con el conteo de renglones y la suma de
+    verificación. El ``_id`` es lo que permite restaurar sin duplicar datos y
+    la línea final permite detectar un archivo truncado antes de restaurarlo.
+
+    Los datos se transmiten lote por lote conforme llegan de ``scroll``, así
+    que la memoria consumida no crece con el tamaño del corpus.
+
     * `:param request:` Objeto *HttpRequets* para pasar el estado de la app a
         través del sistema
     * `:type:` *HttpRequest*
     """
     project_name = settings.NAME
-    # Setting file metadata
-    response = HttpResponse(content_type="text/csv")
     date = datetime.datetime.now()
     format_date = date.strftime("%d-%m-%Y")
+    mappings = es.indices.get_mapping(index=settings.INDEX)
+    # El ``_id`` de Elasticsearch va primero: sin él un restore solo puede
+    # appendear renglones y cada restauración duplica el corpus
+    csv_header = [BACKUP_ID_FIELD] + list(
+        mappings[settings.INDEX]["mappings"]["properties"].keys()
+    )
+    # El cuerpo se transmite por lotes desde `scroll`, no se acumula en memoria
+    response = StreamingHttpResponse(
+        backup_export_lines(es, settings.INDEX, csv_header),
+        content_type="text/csv",
+    )
     response["Content-Disposition"] = (
         f"attachment;filename={project_name}-bkp-{format_date}.csv"
     )
-    writer = csv.writer(response)
-    mappings = es.indices.get_mapping(index=settings.INDEX)
-    csv_header = list(mappings[settings.INDEX]["mappings"]["properties"].keys())
-    # Getting all data from index
-    query = {"query": {"match_all": {}}}
-    r = es.search(index=settings.INDEX, body=query, scroll="1m", size=1000)
-    data_response = r["hits"]
-    scroll_id = r["_scroll_id"]
-    total_rows = data_response["total"]["value"]
-    rows_count = len(data_response["hits"])
-    while rows_count != total_rows:
-        sub_response = es.scroll(scroll_id=scroll_id, scroll="1m")
-        data_response["hits"] += sub_response["hits"]["hits"]
-        rows_count += len(sub_response["hits"]["hits"])
-        scroll_id = sub_response["_scroll_id"]
-    writer.writerow(csv_header)
-    for hit in data_response["hits"]:
-        row = []
-        data = hit["_source"]
-        fields = data.keys()
-        if "l1" not in fields or "l2" not in fields:
-            LOGGER.warning(f"Linea {hit['_id']} en blanco. Se omite")
-            continue
-        else:
-            # Filling list to sort csv row text later
-            row = ["" for _ in range(len(csv_header))]
-            for field in data:
-                # Sorting text on row by header position
-                header_position = csv_header.index(field)
-                row[header_position] = data[field]
-        writer.writerow(row)
     return response
 
 
