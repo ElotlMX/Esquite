@@ -791,6 +791,29 @@ def recreate_index(es_client=None, index=None, config=None):
     LOGGER.info(f"Índice recreado::{index}")
 
 
+def finalize_index(es_client=None, index=None):
+    """**Revive los ajustes por defecto del índice y publica lo indexado**
+
+    Corre al terminar una restauración. Sin esto el índice se queda con
+    ``refresh_interval: -1`` de por vida: los renglones existen pero ninguna
+    búsqueda los ve, y el administrador muestra el corpus vacío.
+
+    :param es_client: Cliente de ``Elasticsearch``, el módulo por defecto
+    :type: ``Elasticsearch``
+    :param index: Índice a publicar, ``settings.INDEX`` por defecto
+    :type: str
+    """
+    es_client = es_client or es
+    index = index or settings.INDEX
+    # ``None`` borra el ajuste personalizado y regresa al valor por defecto
+    es_client.indices.put_settings(
+        index=index, body={"index": {key: None for key in RESTORE_INDEX_SETTINGS}}
+    )
+    # El bulk no refresca: sin esta llamada la página sucesora aún vería 0
+    es_client.indices.refresh(index=index)
+    LOGGER.info(f"Índice publicado::{index}")
+
+
 def restore_from_csv(csv_path, es_client=None, index=None):
     """**Restaura el corpus completo desde un archivo de respaldo**
 
@@ -808,9 +831,10 @@ def restore_from_csv(csv_path, es_client=None, index=None):
     :type: ``Elasticsearch``
     :param index: Índice destino, ``settings.INDEX`` por defecto
     :type: str
-    :return: ``(documentos, renglones, errores)`` donde ``documentos`` cuenta
-        los ``document_id`` distintos del archivo y ``errores`` es la lista de
-        reacciones fallidas del ``bulk``
+    :return: ``(documentos, renglones, errores, pdfs)`` donde ``documentos``
+        cuenta los ``document_id`` distintos del archivo, ``errores`` es la
+        lista de reacciones fallidas del ``bulk`` y ``pdfs`` son los nombres de
+        ``pdf_file`` que el respaldo referencia, sin duplicados
     :rtype: tuple
     """
     es_client = es_client or es
@@ -820,6 +844,7 @@ def restore_from_csv(csv_path, es_client=None, index=None):
     # Se cuentan documentos y renglones al generar las acciones: las reacciones
     # del bulk no devuelven el ``_source``, así que ahí no están los datos
     document_ids = set()
+    pdf_names = set()
     sent_rows = 0
 
     def actions():
@@ -848,6 +873,8 @@ def restore_from_csv(csv_path, es_client=None, index=None):
             sent_rows += 1
             if doc.get("document_id"):
                 document_ids.add(doc["document_id"])
+            if doc.get("pdf_file"):
+                pdf_names.add(os.path.basename(doc["pdf_file"]))
             yield action
 
     success, errors = bulk(
@@ -872,4 +899,4 @@ def restore_from_csv(csv_path, es_client=None, index=None):
         f"Restauración de {index}::renglones={lines}, indexados={success}, "
         f"errores={error_count}"
     )
-    return len(document_ids), lines, errors
+    return len(document_ids), lines, errors, pdf_names

@@ -2,10 +2,12 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 from django.contrib.messages import get_messages
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.http import HttpResponse
 from django.test import Client, SimpleTestCase, override_settings
 from django.urls import reverse
 
@@ -367,6 +369,12 @@ class FakeIndices:
     def create(self, **kwargs):
         self.calls.append(("create", kwargs))
 
+    def put_settings(self, **kwargs):
+        self.calls.append(("put_settings", kwargs))
+
+    def refresh(self, **kwargs):
+        self.calls.append(("refresh", kwargs))
+
 
 class FakeClient:
     def __init__(self):
@@ -401,6 +409,7 @@ class RestoreTests(unittest.TestCase):
                     l1="a",
                     l2="b",
                     variant=" nci ",
+                    pdf_file="a.pdf",
                 ),
                 hit(
                     "id2",
@@ -409,6 +418,7 @@ class RestoreTests(unittest.TestCase):
                     l1="c",
                     l2="d",
                     variant="nci",
+                    pdf_file="a.pdf",
                 ),
                 hit(
                     "id3",
@@ -417,13 +427,15 @@ class RestoreTests(unittest.TestCase):
                     l1="e",
                     l2="f",
                     variant="",
+                    pdf_file="b.pdf",
                 ),
             ]
         )
         record = {}
         with mock.patch.object(helpers, "bulk", fake_bulk(record)):
-            docs, lines, errors = restore_from_csv(path, es_client=FakeClient())
+            docs, lines, errors, pdfs = restore_from_csv(path, es_client=FakeClient())
         self.assertEqual((docs, lines, errors), (2, 3, []))
+        self.assertEqual(pdfs, {"a.pdf", "b.pdf"})
         actions = record["actions"]
         self.assertEqual([a["_id"] for a in actions], ["id1", "id2", "id3"])
         self.assertEqual([a["variant"] for a in actions], ["nci", "nci", ""])
@@ -445,7 +457,7 @@ class RestoreTests(unittest.TestCase):
         path.write_text(lines[0] + "".join(data), encoding="utf-8")
         record = {}
         with mock.patch.object(helpers, "bulk", fake_bulk(record)):
-            docs, rows, _ = restore_from_csv(path, es_client=FakeClient())
+            docs, rows, _, _ = restore_from_csv(path, es_client=FakeClient())
         self.assertEqual((docs, rows), (1, 1))
         self.assertNotIn("_id", record["actions"][0])
 
@@ -498,6 +510,17 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(index_settings["number_of_shards"], 1)
         # La configuración original no se muta: el siguiente create la recibe limpia
         self.assertNotIn("refresh_interval", config["settings"]["index"])
+
+    def test_finalize_index_clears_load_settings_and_refreshes(self):
+        # El bug que esto evita: refresh_interval -1 de por vida deja el corpus
+        # indexado pero invisible para la búsqueda
+        client = FakeClient()
+        helpers.finalize_index(client, index="default")
+        (kind_settings, kwargs_settings), (kind_refresh, _) = client.indices.calls
+        self.assertEqual((kind_settings, kind_refresh), ("put_settings", "refresh"))
+        self.assertEqual(kwargs_settings["index"], "default")
+        for key in helpers.RESTORE_INDEX_SETTINGS:
+            self.assertIsNone(kwargs_settings["body"]["index"][key])
 
     @override_settings(BASE_DIR="/tmp", MEDIA_ROOT="/esquite-media-test/")
     def test_pdf_uploader_refuses_traversal_names(self):
@@ -569,9 +592,10 @@ class RestoreViewTests(SimpleTestCase):
         self.addCleanup(path.unlink)
         self.backup_bytes = text.encode("utf-8")
 
-    def post_restore(self, csv_bytes=None, csv_name="bkp.csv", pdfs=()):
+    def post_restore(self, csv_bytes=None, csv_name="bkp.csv", pdfs=(), pdf_names=()):
         csv_bytes = self.backup_bytes if csv_bytes is None else csv_bytes
-        files = {"csv": SimpleUploadedFile(csv_name, csv_bytes)}
+        # dict con valores mixtos: archivo o lista de archivos por campo
+        files: dict = {"csv": SimpleUploadedFile(csv_name, csv_bytes)}
         if pdfs:
             # lista = varios archivos bajo el mismo campo, como un input
             # multiple real
@@ -590,26 +614,50 @@ class RestoreViewTests(SimpleTestCase):
             mock.patch.object(views, "get_corpus_info", lambda request: (0, [])),
             mock.patch.object(views, "pdf_uploader", record("pdf")),
             mock.patch.object(views, "recreate_index", record("recreate")),
-            mock.patch.object(views, "restore_from_csv", lambda path: (2, 2, [])),
+            mock.patch.object(views, "finalize_index", record("finalize")),
+            mock.patch.object(
+                views, "restore_from_csv", lambda path: (2, 2, [], set(pdf_names))
+            ),
         ):
             response = self.client.post(reverse("restore-docs"), files)
-        return response, recorder
+        # Los stubs de Django resuelven mal la sobrecarga de client.post
+        return cast(HttpResponse, response), recorder
 
     def messages_of(self, response):
         return [m.message for m in get_messages(response.wsgi_request)]
 
     def test_get_renders_the_form(self):
         with mock.patch.object(views, "get_corpus_info", lambda request: (0, [])):
-            response = self.client.get(reverse("restore-docs"))
+            response = cast(HttpResponse, self.client.get(reverse("restore-docs")))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Restaurar respaldo")
+        # las dos zonas separadas que el plan pide (un CSV, PDFs varios) y la
+        # ayuda de formato
+        self.assertContains(response, 'id="csv-drop"')
+        self.assertContains(response, 'id="pdf-drop"')
+        self.assertContains(response, 'id="csv-format"')
+
+    def test_list_docs_links_to_restore(self):
+        with (
+            mock.patch.object(views, "get_corpus_info", lambda request: (0, [])),
+            mock.patch.object(views, "get_variants", lambda: {"status": "OK"}),
+        ):
+            response = self.client.get(reverse("list-docs"))
+        self.assertContains(response, 'href="/corpus-admin/restore/"')
+        self.assertContains(response, "Restaurar respaldo")
+
+    def test_nonempty_index_shows_replace_warning(self):
+        with mock.patch.object(views, "get_corpus_info", lambda request: (42, [])):
+            response = self.client.get(reverse("restore-docs"))
+        self.assertContains(response, "reemplaza el índice completo")
+        self.assertContains(response, "42")
 
     def test_valid_backup_recreates_then_restores_and_redirects(self):
         response, recorder = self.post_restore(pdfs=("a.pdf", "b.pdf"))
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response["Location"], reverse("list-docs"))
         # los dos PDF viajan por getlist, no solo el del cleaned_data
-        self.assertEqual(recorder["calls"], ["pdf", "pdf", "recreate"])
+        self.assertEqual(recorder["calls"], ["pdf", "pdf", "recreate", "finalize"])
         text = " ".join(self.messages_of(response))
         self.assertIn("Respaldo restaurado", text)
 
@@ -629,6 +677,21 @@ class RestoreViewTests(SimpleTestCase):
         response, recorder = self.post_restore(pdfs=("veneno.txt",))
         self.assertEqual(recorder["calls"], [])
         self.assertIn("veneno.txt", " ".join(self.messages_of(response)))
+
+    @override_settings(BASE_DIR="/tmp", MEDIA_ROOT="/esquite-media-warn/")
+    def test_missing_pdf_warning_lists_only_absent_names(self):
+        import shutil
+
+        media = Path("/tmp/esquite-media-warn")
+        shutil.rmtree(media, ignore_errors=True)
+        media.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(shutil.rmtree, media, ignore_errors=True)
+        (media / "existe.pdf").write_bytes(b"%PDF-1.4")
+        response, _ = self.post_restore(pdf_names=["existe.pdf", "falta.pdf"])
+        text = " ".join(self.messages_of(response))
+        self.assertIn("Faltan", text)
+        self.assertIn("falta.pdf", text)
+        self.assertNotIn("existe.pdf", text)
 
 
 if __name__ == "__main__":

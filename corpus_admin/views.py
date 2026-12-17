@@ -1,6 +1,7 @@
 import csv
 import datetime
 import logging
+from pathlib import Path
 
 from django.conf import settings
 from django.contrib import messages
@@ -27,6 +28,7 @@ from .helpers import (
     check_extra_fields,
     csv_reader,
     csv_uploader,
+    finalize_index,
     get_corpus_info,
     get_document_info,
     get_index_config,
@@ -424,7 +426,10 @@ def restore_docs(request):
             for pdf in pdf_files:
                 pdf_uploader(pdf, pdf.name)
             recreate_index()
-            docs, rows, errors = restore_from_csv(csv_tmp_path)
+            docs, rows, errors, pdf_names = restore_from_csv(csv_tmp_path)
+            # Publicar: sin esto el índice se queda en refresh_interval -1 y
+            # la siguiente página muestra 0 documentos
+            finalize_index()
             notification = (
                 f"Respaldo restaurado: <b>{docs}</b> documentos y <b>{rows}</b> "
                 "renglones."
@@ -433,6 +438,23 @@ def restore_docs(request):
             if skipped:
                 notification += f" <b>{skipped}</b> renglones se omitieron al exportar."
             messages.success(request, notification)
+            # El respaldo referencia los PDF por nombre: si no estan en media/
+            # los enlaces quedaran rotos hasta subirlos
+            media_root = Path(settings.BASE_DIR + settings.MEDIA_ROOT)
+            missing = sorted(
+                name for name in pdf_names if not (media_root / name).exists()
+            )
+            if missing:
+                shown = ", ".join(f"<b>{name}</b>" for name in missing[:10])
+                if len(missing) > 10:
+                    shown += f" y {len(missing) - 10} más"
+                messages.warning(
+                    request,
+                    f"Faltan <b>{len(missing)}</b> archivos PDF referenciados "
+                    f"por el respaldo: {shown}. Los enlaces no funcionarán hasta "
+                    "subirlos con el mismo nombre (puedes usar el botón Editar o "
+                    "restaurar otra vez incluyéndolos).",
+                )
             if errors:
                 messages.warning(
                     request,
