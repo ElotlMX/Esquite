@@ -61,6 +61,17 @@ Instalación manual
 
     (env)$ python manage.py runserver 0.0.0.0:8000 &
 
+.. attention::
+
+    **Restauración de respaldos detrás de un proxy inverso.** Al restaurar se
+    sube el respaldo completo (el ``csv`` y sus PDF) en una sola petición.
+    Django no limita el tamaño de los archivos, pero ``nginx`` rechaza por
+    default cuerpos mayores a 1 MB con un error ``413`` antes de que Django
+    los vea. Si se sirve Esquite detrás de nginx, aumentar el límite en la
+    configuración del ``server`` o ``location``::
+
+        client_max_body_size 200m;
+
 Imagen de Docker
 ================
 

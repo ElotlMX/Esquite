@@ -22,6 +22,10 @@
                <a href="{% url 'export-corpus-data' %}" id="export-data" class="btn btn-success" >
                  Exportar <i class="fa fa-cloud-download"></i></a>
              </span>
+             <span data-toggle="tooltip" data-placement="right" title="Restaurar el índice desde un respaldo">
+               <a href="{% url 'restore-docs' %}" id="restore-data" class="btn btn-primary" >
+                 Restaurar respaldo <i class="fa fa-cloud-upload"></i></a>
+             </span>
           </h3>
        </div>
      </div>

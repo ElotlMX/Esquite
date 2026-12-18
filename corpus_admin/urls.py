@@ -10,6 +10,7 @@ urlpatterns = [
     path("add/<str:_id>", views.add_doc_data, name="add"),
     path("delete/", views.delete_doc, name="delete"),
     path("export-corpus-data/", views.export_data, name="export-corpus-data"),
+    path("restore/", views.restore_docs, name="restore-docs"),
     path(
         "extra-fields/csv/<path:csv_file_name>/doc/<str:document_name>/pdf/<str:pdf_file_name>/",
         views.extra_fields,

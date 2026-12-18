@@ -1,0 +1,243 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block content %}
+  <h1 class="my-4">Restaurar respaldo</h1>
+  <hr class="mb-3">
+  {% if total > 0 %}
+    <div class="alert alert-warning" role="alert">
+      <i class="fa fa-exclamation-triangle"></i>
+      El índice <b>{{ index }}</b> tiene <b>{{ total }}</b> renglones.
+      Restaurar <b>reemplaza el índice completo</b>: los documentos agregados
+      después de exportar el respaldo se pierden.
+    </div>
+  {% endif %}
+  <div class="jumbotron pt-5 pb-2">
+    <style>
+      .drop-zone {
+        border: 2px dashed #ced4da;
+        border-radius: 0.5rem;
+        cursor: pointer;
+      }
+      .drop-zone:hover,
+      .drop-zone:focus,
+      .drop-zone.border-primary {
+        border-color: #007bff;
+        background-color: rgba(0, 123, 255, 0.05);
+        outline: none;
+      }
+    </style>
+    <form action="{% url 'restore-docs' %}" method="post" enctype="multipart/form-data" id="restore-docs-form">
+      {% csrf_token %}
+      <div class="form-group row">
+        <div class="col-12 col-lg-6">
+          <label class="font-weight-bold">
+            <i class="fa fa-file-excel-o"></i> Respaldo (CSV)
+          </label>
+          <div class="drop-zone p-4 text-center" id="csv-drop" tabindex="0" role="button"
+               aria-label="Zona para soltar el respaldo CSV">
+            <p class="mb-1" id="csv-drop-hint">
+              Arrastra aquí el respaldo <b>.csv</b> o haz clic para seleccionarlo
+            </p>
+            <p class="mb-0 text-muted d-none" id="csv-info"></p>
+          </div>
+          <small class="form-text text-danger d-none" id="csv-error"></small>
+          <div class="d-none">{{ form.csv }}</div>
+        </div>
+        <div class="col-12 col-lg-6">
+          <label class="font-weight-bold">
+            <i class="fa fa-file-pdf-o"></i> Archivos PDF <small class="text-muted font-weight-normal">(opcional)</small>
+          </label>
+          <div class="drop-zone p-4 text-center" id="pdf-drop" tabindex="0" role="button"
+               aria-label="Zona para soltar archivos PDF">
+            <p class="mb-1">
+              Arrastra los PDF o haz clic para seleccionarlos
+            </p>
+            <p class="mb-0 text-muted">
+              Se guardan con su nombre tal cual: el respaldo los referencia por ese nombre.
+            </p>
+          </div>
+          <ul class="list-group mt-2 d-none" id="pdf-list"></ul>
+          <small class="form-text text-muted d-none" id="pdf-count"></small>
+          <small class="form-text text-danger d-none" id="pdf-error"></small>
+          <div class="d-none">{{ form.pdfs }}</div>
+        </div>
+      </div>
+      <div class="form-group row">
+        <div class="col-md-2 pt-2">
+          <a href="{% url 'list-docs' %}" class="badge badge-light">
+            <i class="fa fa-arrow-left"></i> Regresar
+          </a>
+        </div>
+        <div class="col col-md-3">
+          <button type="submit" class="btn btn-primary btn-block mt-2" id="restore-docs-btn">
+            Restaurar <i class="fa fa-database"></i>
+          </button>
+        </div>
+        <div class="col col-md-3">
+          <button type="button" class="btn btn-secondary btn-block mt-2" data-toggle="modal" data-target="#csv-format">
+            Ayuda <i class="fa fa-file-excel-o"></i>
+          </button>
+        </div>
+      </div>
+    </form>
+  </div>
+
+<!-- Help Modal -->
+<div class="modal fade" id="csv-format" tabindex="-1" role="dialog" aria-labelledby="exampleModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-diaog-centered" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="exampleModalLabel">Formato de los archivos CSV</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close">
+          <span aria-hidden="true">&times;</span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p>Un respaldo exportado con el botón <b>Exportar</b> se restaura tal
+        cual: inicia con una línea de metadatos, incluye la columna
+        <code>_id</code> y termina con la línea <code>#esquite-end:</code> que
+        permite detectar archivos truncados.</p>
+        <p>Si se restaura un respaldo antiguo (sin <code>_id</code>) también
+        funciona, pero Elasticsearch asigna identificadores nuevos.</p>
+        <p>Los PDF no viajan dentro del respaldo: el respaldo solo guarda el
+        <b>nombre</b> del archivo, así que los PDF deben subirse en esta misma
+        pantalla con exactamente el mismo nombre que aparece en la columna
+        <code>pdf_file</code>.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-dismiss="modal">Cerrar</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block javascript %}
+<script charset="utf-8">
+  let csvInput = $("#id_csv")[0];
+  let pdfInput = $("#id_pdfs")[0];
+  // La validación la hace la vista: un input oculto con required mostraría el
+  // aviso nativo en un lugar invisible
+  $(csvInput).prop("required", false);
+
+  function fmtSize(bytes) {
+    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB";
+    if (bytes >= 1024) return (bytes / 1024).toFixed(1) + " KB";
+    return bytes + " B";
+  }
+
+  function showError(id, message) {
+    let $err = $(id);
+    if (message) $err.html(message).removeClass("d-none");
+    else $err.addClass("d-none").html("");
+  }
+
+  function renderCsv() {
+    let file = csvInput.files[0];
+    if (!file) {
+      $("#csv-info").addClass("d-none");
+      return;
+    }
+    $("#csv-drop-hint").addClass("d-none");
+    $("#csv-info").removeClass("d-none").text(
+      file.name + " (" + fmtSize(file.size) + ")"
+    );
+  }
+
+  function renderPdfs() {
+    let files = pdfInput.files;
+    let $list = $("#pdf-list").empty();
+    for (let i = 0; i < files.length; i++) {
+      $list.append(
+        $('<li class="list-group-item d-flex justify-content-between align-items-center">')
+          .append($("<span>").text(files[i].name + " (" + fmtSize(files[i].size) + ")"))
+          .append(
+            $('<button type="button" class="badge badge-danger">')
+              .attr("data-index", i)
+              .html('Quitar <i class="fa fa-times"></i>')
+          )
+      );
+    }
+    if (files.length) {
+      $list.removeClass("d-none");
+      $("#pdf-count").removeClass("d-none").text(files.length + " PDF seleccionados");
+    } else {
+      $list.addClass("d-none");
+      $("#pdf-count").addClass("d-none");
+    }
+  }
+
+  function setFiles(input, files) {
+    let transfer = new DataTransfer();
+    for (let i = 0; i < files.length; i++) transfer.items.add(files[i]);
+    input.files = transfer.files;
+  }
+
+  function wireZone(zoneId, input, onFiles) {
+    $(zoneId).on("click keydown", function (e) {
+      if (e.type === "keydown" && e.key !== "Enter" && e.key !== " ") return;
+      input.click();
+    });
+    $(input).on("change", function () {
+      onFiles(input.files);
+    });
+    $(zoneId).on("dragover dragenter", function (e) {
+      e.preventDefault();
+      $(zoneId).addClass("border-primary");
+    }).on("dragleave drop", function (e) {
+      $(zoneId).removeClass("border-primary");
+    }).on("drop", function (e) {
+      e.preventDefault();
+      onFiles(e.originalEvent.dataTransfer.files);
+    });
+  }
+
+  wireZone("#csv-drop", csvInput, function (files) {
+    let csvs = [...files].filter(f => f.name.toLowerCase().endsWith(".csv"));
+    if (!csvs.length && files.length) {
+      showError("#csv-error", "El respaldo debe ser un archivo <code>.csv</code>.");
+      return;
+    }
+    if (csvs.length > 1) {
+      showError("#csv-error", "un solo archivo de respaldo: se usó " + csvs[0].name + ".");
+    } else {
+      showError("#csv-error", "");
+    }
+    setFiles(csvInput, csvs.slice(0, 1));
+    renderCsv();
+  });
+
+  wireZone("#pdf-drop", pdfInput, function (files) {
+    let fresh = [...files].filter(f => !f.name.toLowerCase().endsWith(".pdf"));
+    let ok = [...files].filter(f => f.name.toLowerCase().endsWith(".pdf"));
+    if (fresh.length) {
+      showError("#pdf-error", fresh.map(f => f.name).join(", ") + " no son <code>.pdf</code> y se ignoraron.");
+    } else {
+      showError("#pdf-error", "");
+    }
+    setFiles(pdfInput, [...pdfInput.files, ...ok]);
+    renderPdfs();
+  });
+
+  // Quitar un PDF de la lista reconstruye el DataTransfer sin ese índice
+  $("#pdf-list").on("click", "button", function () {
+    let drop = parseInt($(this).attr("data-index"), 10);
+    let keep = [...pdfInput.files].filter((_, i) => i !== drop);
+    setFiles(pdfInput, keep);
+    renderPdfs();
+  });
+
+  let $btn = $("#restore-docs-btn");
+  $("#restore-docs-form").on("submit", function (e) {
+    if (!csvInput.files.length) {
+      e.preventDefault();
+      showError("#csv-error", "Selecciona el archivo de respaldo.");
+      return;
+    }
+    // Una restauración completa tarda decenas de segundos
+    let spinner = 'Restaurando <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>';
+    $btn.html(spinner).prop("disabled", true);
+  });
+</script>
+{% endblock javascript %}

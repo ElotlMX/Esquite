@@ -1,25 +1,41 @@
 import csv
 import datetime
 import logging
+from pathlib import Path
 
 from django.conf import settings
 from django.contrib import messages
-from django.http import HttpResponse, HttpResponseRedirect
+from django.http import (
+    HttpResponseRedirect,
+    StreamingHttpResponse,
+)
 from django.shortcuts import render
+from django.urls import reverse
 from elasticsearch import Elasticsearch
 from elasticsearch import exceptions as es_exceptions
 
 from searcher.helpers import data_processor, get_variants, query_kreator
 
-from .forms import AddDocumentDataForm, DocumentEditForm, NewDocumentForm
+from .forms import (
+    AddDocumentDataForm,
+    DocumentEditForm,
+    NewDocumentForm,
+    RestoreDocumentForm,
+)
 from .helpers import (
+    BACKUP_ID_FIELD,
+    backup_export_lines,
     check_extra_fields,
     csv_reader,
     csv_uploader,
+    finalize_index,
     get_corpus_info,
     get_document_info,
     get_index_config,
     pdf_uploader,
+    read_backup_metadata,
+    recreate_index,
+    restore_from_csv,
     save_csv_temporarily,
     update_config,
 )
@@ -352,6 +368,115 @@ def delete_doc(request):
         return HttpResponseRedirect("/corpus-admin/")
 
 
+def restore_docs(request):
+    """**Vista que restaura el corpus desde un respaldo**
+
+    El respaldo reemplaza el índice completo: el ``csv`` se guarda y se valida
+    por completo *antes* de borrar nada, así que cualquier error de datos se
+    reporta con el corpus intacto. Los PDF se guardan por su nombre porque el
+    respaldo los referencia sin guardar sus bytes.
+
+    Si la restauración se interrumpe, volver a subir el mismo archivo es la
+    recuperación: converge al mismo conteo de renglones.
+
+    * `:param request:` Objeto *HttpRequets* para pasar el estado de la app a
+        través del sistema
+    * `:type:` *HttpRequest*
+    """
+    total, _ = get_corpus_info(request)
+    form = RestoreDocumentForm(request.POST or None, request.FILES or None)
+
+    def render_form():
+        return render(
+            request,
+            "corpus-admin/restore-docs.html",
+            {"form": form, "total": total, "index": settings.INDEX},
+        )
+
+    if request.method == "POST":
+        if not form.is_valid():
+            messages.error(request, "Selecciona el archivo de respaldo")
+            return render_form()
+        csv_file = form.cleaned_data["csv"]
+        # MultipleFileField ya analizó todos los archivos seleccionados
+        pdf_files = form.cleaned_data["pdfs"]
+        if not csv_file.name.lower().endswith(".csv"):
+            messages.error(
+                request, "El archivo de respaldo debe ser en formato <code>.csv</code>"
+            )
+            return render_form()
+        for pdf in pdf_files:
+            if not pdf.name.lower().endswith(".pdf"):
+                messages.error(
+                    request, f"<b>{pdf.name}</b> no es un archivo <code>.pdf</code>"
+                )
+                return render_form()
+        csv_tmp_path = save_csv_temporarily(csv_file)
+        if not csv_tmp_path:
+            messages.error(request, "Error al procesar el archivo CSV en el servidor.")
+            return render_form()
+        try:
+            # Validar antes de tocar Elasticsearch: un respaldo truncado o
+            # corrupto se rechaza con el corpus intacto
+            try:
+                info = read_backup_metadata(csv_tmp_path)
+            except ValueError as e:
+                messages.error(request, str(e))
+                return render_form()
+            for pdf in pdf_files:
+                # El respaldo referencia los PDF por su nombre exacto: hay que
+                # sobrescribir, un sufijo dejaría el enlace huérfano
+                pdf_uploader(pdf, pdf.name, overwrite=True)
+            recreate_index()
+            docs, rows, errors, pdf_names = restore_from_csv(csv_tmp_path)
+            # Publicar: sin esto el índice se queda en refresh_interval -1 y
+            # la siguiente página muestra 0 documentos
+            finalize_index()
+            notification = (
+                f"Respaldo restaurado: <b>{docs}</b> documentos y <b>{rows}</b> "
+                "renglones."
+            )
+            skipped = int(info["end"].get("skipped", 0) or 0)
+            if skipped:
+                notification += f" <b>{skipped}</b> renglones se omitieron al exportar."
+            messages.success(request, notification)
+            # El respaldo referencia los PDF por nombre: si no estan en media/
+            # los enlaces quedaran rotos hasta subirlos
+            media_root = Path(settings.BASE_DIR + settings.MEDIA_ROOT)
+            missing = sorted(
+                name for name in pdf_names if not (media_root / name).exists()
+            )
+            if missing:
+                shown = ", ".join(f"<b>{name}</b>" for name in missing[:10])
+                if len(missing) > 10:
+                    shown += f" y {len(missing) - 10} más"
+                messages.warning(
+                    request,
+                    f"Faltan <b>{len(missing)}</b> archivos PDF referenciados "
+                    f"por el respaldo: {shown}. Los enlaces no funcionarán hasta "
+                    "subirlos con el mismo nombre (puedes usar el botón Editar o "
+                    "restaurar otra vez incluyéndolos).",
+                )
+            if errors:
+                messages.warning(
+                    request,
+                    f"<b>{len(errors)}</b> renglones no se pudieron indexar. "
+                    "Revisa el log del servidor.",
+                )
+            return HttpResponseRedirect(reverse("list-docs"))
+        except es_exceptions.ConnectionError:
+            messages.error(
+                request,
+                "No se pudo conectar a Elasticsearch durante la restauración. "
+                "Vuelve a subir el mismo respaldo para recuperarla.",
+            )
+            return render_form()
+        finally:
+            if csv_tmp_path and csv_tmp_path.exists():
+                csv_tmp_path.unlink()
+    return render_form()
+
+
 def export_data(request):
     """**Vista que exporta la base de datos completa del índice**
 
@@ -359,49 +484,36 @@ def export_data(request):
     Se genera un respaldo de la base de datos en formato ``csv`` con el que se
     puede restaurar en otro índice de Elasticsearch.
 
+    El respaldo es de la versión 2: una línea de metadatos, la cabecera con la
+    columna ``_id`` de Elasticsearch como primer campo, un renglón por
+    documento y una línea final con el conteo de renglones y la suma de
+    verificación. El ``_id`` es lo que permite restaurar sin duplicar datos y
+    la línea final permite detectar un archivo truncado antes de restaurarlo.
+
+    Los datos se transmiten lote por lote conforme llegan de ``scroll``, así
+    que la memoria consumida no crece con el tamaño del corpus.
+
     * `:param request:` Objeto *HttpRequets* para pasar el estado de la app a
         través del sistema
     * `:type:` *HttpRequest*
     """
     project_name = settings.NAME
-    # Setting file metadata
-    response = HttpResponse(content_type="text/csv")
     date = datetime.datetime.now()
     format_date = date.strftime("%d-%m-%Y")
+    mappings = es.indices.get_mapping(index=settings.INDEX)
+    # El ``_id`` de Elasticsearch va primero: sin él un restore solo puede
+    # appendear renglones y cada restauración duplica el corpus
+    csv_header = [BACKUP_ID_FIELD] + list(
+        mappings[settings.INDEX]["mappings"]["properties"].keys()
+    )
+    # El cuerpo se transmite por lotes desde `scroll`, no se acumula en memoria
+    response = StreamingHttpResponse(
+        backup_export_lines(es, settings.INDEX, csv_header),
+        content_type="text/csv",
+    )
     response["Content-Disposition"] = (
         f"attachment;filename={project_name}-bkp-{format_date}.csv"
     )
-    writer = csv.writer(response)
-    mappings = es.indices.get_mapping(index=settings.INDEX)
-    csv_header = list(mappings[settings.INDEX]["mappings"]["properties"].keys())
-    # Getting all data from index
-    query = {"query": {"match_all": {}}}
-    r = es.search(index=settings.INDEX, body=query, scroll="1m", size=1000)
-    data_response = r["hits"]
-    scroll_id = r["_scroll_id"]
-    total_rows = data_response["total"]["value"]
-    rows_count = len(data_response["hits"])
-    while rows_count != total_rows:
-        sub_response = es.scroll(scroll_id=scroll_id, scroll="1m")
-        data_response["hits"] += sub_response["hits"]["hits"]
-        rows_count += len(sub_response["hits"]["hits"])
-        scroll_id = sub_response["_scroll_id"]
-    writer.writerow(csv_header)
-    for hit in data_response["hits"]:
-        row = []
-        data = hit["_source"]
-        fields = data.keys()
-        if "l1" not in fields or "l2" not in fields:
-            LOGGER.warning(f"Linea {hit['_id']} en blanco. Se omite")
-            continue
-        else:
-            # Filling list to sort csv row text later
-            row = ["" for _ in range(len(csv_header))]
-            for field in data:
-                # Sorting text on row by header position
-                header_position = csv_header.index(field)
-                row[header_position] = data[field]
-        writer.writerow(row)
     return response
 
 
